@@ -15,6 +15,9 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--selftest")
             return Selftest.Run(args);
 
+        if (args.Length > 0 && (args[0] == "--verify-browser" || args[0] == "--gen-manifest"))
+            return BrowserCli.Run(args);
+
         // Hidden test/automation mode: PEB.exe --test-run <password> [--profile <name>] [--keep-session] <chrome args...>
         // Skips the password dialog and the status window. Never use it in normal operation.
         bool testMode = false;
@@ -63,6 +66,37 @@ internal static class Program
             {
                 MessageBox.Show("找不到浏览器：\n" + chromeExe + "\n\n请把 ungoogled-chromium 便携版解压到 browser 目录。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 3;
+            }
+
+            // Browser integrity: every file under browser/ must match browser.manifest (SHA3-256).
+            try
+            {
+                BrowserVerifyResult integrity = BrowserIntegrity.Verify(baseDir);
+                if (integrity.ManifestMissing)
+                {
+                    List<ManifestEntry> entries = BrowserIntegrity.BuildManifest(BrowserIntegrity.BrowserDir(baseDir));
+                    BrowserIntegrity.WriteManifest(baseDir, entries);
+                    Log.Warn("browser.manifest missing; generated (" + entries.Count + " files, trust-on-first-use)");
+                }
+                else if (!integrity.Ok)
+                {
+                    string detail = string.Join("\n", integrity.Problems.Take(10));
+                    Log.Error("browser integrity FAILED: " + integrity.Problems.Count + " problem(s): " + string.Join(" | ", integrity.Problems.Take(10)));
+                    if (!testMode)
+                        MessageBox.Show("浏览器文件校验失败（可能被修改或损坏）：\n" + detail + "\n\nPEB 已拒绝启动。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 8;
+                }
+                else
+                {
+                    Log.Info("browser integrity OK: " + integrity.Checked + " files");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("browser integrity check failed: " + ex.Message);
+                if (!testMode)
+                    MessageBox.Show("浏览器文件校验出错：\n" + ex.Message, "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 8;
             }
 
             string profilesDir = Path.Combine(baseDir, "profiles");

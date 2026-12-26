@@ -8,6 +8,7 @@
 ```
 PEB.exe        启动器（自包含单文件，Win10 x64 可直接运行，约 45 MB）
 browser/       ungoogled-chromium 159（去谷歌化 Chromium：无 Google 服务、无遥测、无 Safe Browsing）
+browser.manifest  browser/ 的完整性清单（SHA3-256，每个文件一行）
 profiles/      各 profile 的加密卷：<名字>.volume（内含浏览器配置 + os_crypt 密钥）
 flags.txt      （可选）每行一个 Chromium 启动参数
 peb.log        运行日志（不记密码）
@@ -50,6 +51,17 @@ src/           启动器源码（C#，.NET 9）
 - Chromium 的 `os_crypt` 密钥随卷保存；解包时用当前 Windows 用户的 DPAPI 重新封装写入 `Local State`，换机器/换用户后仍可解出 Cookie（DPAPI 只保护本机临时副本）。
 - 卷内只打包必要配置：`profile/`（排除缓存、GPU 缓存、Crashpad 等）与 `keys/oscrypt.key`。
 
+## 浏览器完整性校验（SHA3-256）
+
+启动时（解锁 profile 之前）用 SHA3-256（FIPS 202）逐个校验 `browser/` 下的所有文件，对照同目录的 `browser.manifest`：
+- 任一文件被修改、缺失，或出现清单外的文件，PEB 拒绝启动（退出码 8）并列出问题。
+- `browser.manifest` 缺失时首次启动会自动生成（信任首次使用，TOFU），日志记 `browser.manifest missing; generated`。
+- 校验 75 个文件（约 430 MB）实测耗时约 6 秒，按文件并行计算。
+- 重新生成清单：`PEB.exe --gen-manifest`；只校验不启动：`PEB.exe --verify-browser`（0 通过 / 1 不通过 / 2 清单缺失或格式错误）。
+- SHA3-256 为自实现（托管代码，不依赖系统 CNG），自检里用 NIST 官方向量（空串、`abc`、多块 1000 字节）验证。
+
+注意：`browser.manifest` 与 `PEB.exe` 都在 U 盘上是明文，这一层防的是**文件损坏、误替换、混入多余文件**；能改写 U 盘的人可以把清单一起改掉，要防这种篡改需要把清单放进加密卷（受卷 HMAC 保护）或给 exe 做代码签名。
+
 ## 从源码构建
 
 需要 .NET 9 SDK，Windows x64。在项目根目录执行：
@@ -62,7 +74,8 @@ pwsh ./build.ps1
 
 ## 调试/自检
 
-- `PEB.exe --selftest [--log 路径]`：16 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、备份恢复、DPAPI、打包过滤、擦除、改密码重加密并删旧备份、profile 名校验）。
+- `PEB.exe --selftest [--log 路径]`：18 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、备份恢复、DPAPI、打包过滤、擦除、改密码重加密并删旧备份、profile 名校验、SHA3-256 官方向量、浏览器清单校验与篡改检测）。
+- `PEB.exe --verify-browser [--base 目录]` / `PEB.exe --gen-manifest [--base 目录]`：校验/生成 `browser.manifest`。
 - `PEB.exe --test-run <密码> [--profile <名字>] [--keep-session] <chromium 参数...>`：免对话框跑一遍（用于自动化，默认 profile 为 `default`）。
 - 会话临时目录默认在安装目录下的 `session\<guid>`（如 U 盘）；安装目录不可写时退回 `%TEMP%\peb\<guid>`；环境变量 `PEB_SESSION_ROOT` 可覆盖。Chromium 子进程的 `TEMP/TMP` 也指向该会话目录，宿主机的 `%TEMP%` 不会收到明文。
 
@@ -71,5 +84,6 @@ pwsh ./build.ps1
 - 浏览器运行期间，解包出的配置在会话目录（默认安装目录下 `session\`）是明文的；PEB 在正常退出后覆写并删除该目录。若进程被强杀或断电，会话目录会残留明文，需手动清理（PEB 下次启动会清理无锁的旧会话目录）。
 - SSD/写时复制文件系统上「覆写」不能 100% 保证物理擦除；强对抗场景请配合整盘加密。
 - 只支持 Windows x64；未做代码签名，首次运行会出现 SmartScreen/「打开文件 - 安全警告」提示。
+- 浏览器完整性清单 `browser.manifest` 是明文文件，只能发现损坏/误替换，不能阻止有意同时改写清单与 PEB.exe 的攻击者。
 - 在受限沙箱（如本机 DSH 环境）里 Chromium 需 `flags.txt` 加 `--no-sandbox`；普通 Windows 机器不要加。
 - 跨机器/跨用户解密依赖 DPAPI 重封装逻辑，已由自检模拟，未在第二台实体机实测。

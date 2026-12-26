@@ -261,6 +261,65 @@ internal static class Selftest
             Assert(!Profiles.IsValidName(""), "empty should be invalid");
         });
 
+        Check("sha3-256 known vectors", () =>
+        {
+            Assert(Convert.ToHexString(Sha3_256.HashData(Array.Empty<byte>())).ToLowerInvariant()
+                == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a", "empty vector");
+            Assert(Convert.ToHexString(Sha3_256.HashData(Encoding.UTF8.GetBytes("abc"))).ToLowerInvariant()
+                == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532", "abc vector");
+            Assert(Convert.ToHexString(Sha3_256.HashData(Encoding.UTF8.GetBytes("PEB browser integrity test"))).ToLowerInvariant()
+                == "78068c5dc6f62bced5bc6ba76db85d9bc1c20602dfcb8728ea25cb3e7a5fb5eb", "PEB vector");
+            byte[] data = new byte[1000];
+            for (int i = 0; i < data.Length; i++) data[i] = (byte)((i * 7 + 3) & 0xff);
+            Assert(Convert.ToHexString(Sha3_256.HashData(data)).ToLowerInvariant()
+                == "bd8b4d76041e0135e53fab1aaf425c7b1c129d8878ffb64cc31230ccafd7dc7c", "1000-byte multi-block vector");
+        });
+
+        Check("browser manifest verify and tamper detection", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "peb-selftest-" + Guid.NewGuid().ToString("N"));
+            string browser = Path.Combine(dir, "browser");
+            Directory.CreateDirectory(Path.Combine(browser, "sub"));
+            try
+            {
+                File.WriteAllText(Path.Combine(browser, "a.txt"), "alpha");
+                File.WriteAllBytes(Path.Combine(browser, "sub", "b.bin"), RandomNumberGenerator.GetBytes(4096));
+
+                List<ManifestEntry> entries = BrowserIntegrity.BuildManifest(browser);
+                Assert(entries.Count == 2, "expected 2 manifest entries");
+                BrowserIntegrity.WriteManifest(dir, entries);
+
+                BrowserVerifyResult ok = BrowserIntegrity.Verify(dir);
+                Assert(ok.Ok && ok.Checked == 2 && ok.Matched == 2, "clean tree should verify");
+
+                // modify a file
+                File.WriteAllText(Path.Combine(browser, "a.txt"), "alphX");
+                BrowserVerifyResult modified = BrowserIntegrity.Verify(dir);
+                Assert(!modified.Ok && modified.Problems.Any(p => p.StartsWith("modified: a.txt")), "modified file not detected");
+
+                // restore, then delete a file
+                File.WriteAllText(Path.Combine(browser, "a.txt"), "alpha");
+                File.Delete(Path.Combine(browser, "sub", "b.bin"));
+                BrowserVerifyResult missing = BrowserIntegrity.Verify(dir);
+                Assert(!missing.Ok && missing.Problems.Any(p => p.StartsWith("missing: sub/b.bin")), "missing file not detected");
+
+                // extra file
+                File.WriteAllBytes(Path.Combine(browser, "sub", "b.bin"), new byte[4096]);
+                BrowserIntegrity.WriteManifest(dir, BrowserIntegrity.BuildManifest(browser));
+                File.WriteAllText(Path.Combine(browser, "injected.dll"), "x");
+                BrowserVerifyResult extra = BrowserIntegrity.Verify(dir);
+                Assert(!extra.Ok && extra.Problems.Any(p => p.StartsWith("extra: injected.dll")), "extra file not detected");
+
+                // missing manifest is reported
+                File.Delete(BrowserIntegrity.ManifestPath(dir));
+                Assert(BrowserIntegrity.Verify(dir).ManifestMissing, "missing manifest not reported");
+            }
+            finally
+            {
+                FsUtil.WipeDirectory(dir);
+            }
+        });
+
         Output.AppendLine($"SUMMARY passed={_passed} failed={_failed}");
     }
 }
