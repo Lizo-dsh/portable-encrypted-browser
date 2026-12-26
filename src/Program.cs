@@ -131,7 +131,20 @@ internal static class Program
 
             string sessionRoot = Environment.GetEnvironmentVariable("PEB_SESSION_ROOT") ?? "";
             if (string.IsNullOrWhiteSpace(sessionRoot))
-                sessionRoot = Path.Combine(Path.GetTempPath(), "peb");
+            {
+                // Default: keep the plaintext session inside the portable directory (on the USB stick)
+                // so the host machine's %TEMP% never receives plaintext. Fall back to %TEMP% if the
+                // portable directory is not writable (read-only media).
+                sessionRoot = Path.Combine(baseDir, "session");
+                try
+                {
+                    Directory.CreateDirectory(sessionRoot);
+                }
+                catch
+                {
+                    sessionRoot = Path.Combine(Path.GetTempPath(), "peb");
+                }
+            }
             Directory.CreateDirectory(sessionRoot);
             CleanupStaleSessions(sessionRoot);
             string sessionDir = Path.Combine(sessionRoot, Guid.NewGuid().ToString("N"));
@@ -159,6 +172,11 @@ internal static class Program
             psi.ArgumentList.Add("--user-data-dir=" + profileDir);
             psi.ArgumentList.Add("--no-first-run");
             psi.ArgumentList.Add("--no-default-browser-check");
+            // Keep Chromium's own temp files inside the session directory as well.
+            string chromeTmp = Path.Combine(sessionDir, "tmp");
+            Directory.CreateDirectory(chromeTmp);
+            psi.Environment["TEMP"] = chromeTmp;
+            psi.Environment["TMP"] = chromeTmp;
 
             string flagsFile = Path.Combine(baseDir, "flags.txt");
             if (File.Exists(flagsFile))
