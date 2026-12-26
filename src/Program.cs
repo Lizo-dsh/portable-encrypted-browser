@@ -1,0 +1,326 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Windows.Forms;
+using Peb.Crypto;
+using Peb.Forms;
+
+namespace Peb;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == "--selftest")
+            return Selftest.Run(args);
+
+        // Hidden test/automation mode: PEB.exe --test-run <password> [--keep-session] <chrome args...>
+        // Skips the password dialog and the status window. Never use it in normal operation.
+        bool testMode = false;
+        string? testPassword = null;
+        bool keepSession = false;
+        var forwardArgs = new List<string>();
+        if (args.Length >= 2 && args[0] == "--test-run")
+        {
+            testMode = true;
+            testPassword = args[1];
+            for (int i = 2; i < args.Length; i++)
+            {
+                if (args[i] == "--keep-session")
+                    keepSession = true;
+                else
+                    forwardArgs.Add(args[i]);
+            }
+        }
+        else
+        {
+            foreach (string a in args)
+            {
+                if (!a.StartsWith("--", StringComparison.Ordinal))
+                    forwardArgs.Add(a);
+            }
+        }
+
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string chromeExe = Path.Combine(baseDir, "browser", "chrome.exe");
+        string volPath = Path.Combine(baseDir, "data.volume");
+        string bakPath = volPath + ".bak";
+        string tmpPath = volPath + ".tmp";
+        Log.Init(Path.Combine(baseDir, "peb.log"));
+        Log.Info("PEB start, base=" + baseDir);
+
+        string mutexName = "Local\\PEB_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(baseDir.ToLowerInvariant())))[..16];
+        using var mutex = new Mutex(initiallyOwned: true, mutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            MessageBox.Show("PEB 已经在这个目录运行中。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return 2;
+        }
+
+        try
+        {
+            if (!File.Exists(chromeExe))
+            {
+                MessageBox.Show("找不到浏览器：\n" + chromeExe + "\n\n请把 ungoogled-chromium 便携版解压到 browser 目录。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 3;
+            }
+
+            // Recovery: restore from backup if the main volume is missing.
+            if (!File.Exists(volPath) && File.Exists(bakPath))
+            {
+                try
+                {
+                    File.Move(bakPath, volPath);
+                    Log.Warn("recovered data.volume from .bak");
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("recover from .bak failed: " + ex.Message);
+                }
+            }
+            if (File.Exists(tmpPath) && File.Exists(volPath))
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+
+            bool isNew = !File.Exists(volPath);
+            string password;
+            if (testMode)
+            {
+                password = testPassword!;
+            }
+            else
+            {
+                using var dlg = new PasswordForm(isNew);
+                if (dlg.ShowDialog() != DialogResult.OK)
+                {
+                    Log.Info("password dialog cancelled");
+                    return 1;
+                }
+                password = dlg.Password;
+            }
+
+            byte[] payload;
+            if (isNew)
+            {
+                payload = ProfileStore.Pack(Path.Combine(Path.GetTempPath(), "peb-empty-does-not-exist"), null);
+            }
+            else
+            {
+                try
+                {
+                    payload = Volume.Open(File.ReadAllBytes(volPath), password);
+                }
+                catch (Volume.WrongPasswordException)
+                {
+                    MessageBox.Show("密码错误。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return 4;
+                }
+                catch (Volume.CorruptVolumeException ex)
+                {
+                    MessageBox.Show("数据文件损坏：" + ex.Message, "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 5;
+                }
+            }
+            Log.Info(isNew ? "new volume" : "volume unlocked");
+
+            string sessionRoot = Environment.GetEnvironmentVariable("PEB_SESSION_ROOT") ?? "";
+            if (string.IsNullOrWhiteSpace(sessionRoot))
+                sessionRoot = Path.Combine(Path.GetTempPath(), "peb");
+            Directory.CreateDirectory(sessionRoot);
+            CleanupStaleSessions(sessionRoot);
+            string sessionDir = Path.Combine(sessionRoot, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(sessionDir);
+            string profileDir = Path.Combine(sessionDir, "profile");
+            using var lockStream = new FileStream(Path.Combine(sessionDir, "owner.lock"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+
+            byte[]? rawKey = ProfileStore.Unpack(payload, profileDir);
+            if (rawKey != null)
+            {
+                ProfileStore.ApplyOscryptKey(profileDir, rawKey);
+                Log.Info("oscrypt key re-wrapped for current user");
+            }
+            else
+            {
+                Log.Info("no oscrypt key in payload (fresh profile)");
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = chromeExe,
+                WorkingDirectory = Path.GetDirectoryName(chromeExe)!,
+                UseShellExecute = false,
+            };
+            psi.ArgumentList.Add("--user-data-dir=" + profileDir);
+            psi.ArgumentList.Add("--no-first-run");
+            psi.ArgumentList.Add("--no-default-browser-check");
+
+            string flagsFile = Path.Combine(baseDir, "flags.txt");
+            if (File.Exists(flagsFile))
+            {
+                foreach (string line in File.ReadAllLines(flagsFile))
+                {
+                    string t = line.Trim();
+                    if (t.Length > 0 && !t.StartsWith('#'))
+                        psi.ArgumentList.Add(t);
+                }
+            }
+            foreach (string a in forwardArgs)
+                psi.ArgumentList.Add(a);
+
+            Process? proc;
+            try
+            {
+                proc = Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("chrome start failed: " + ex);
+                MessageBox.Show("启动浏览器失败：" + ex.Message, "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                lockStream.Dispose();
+                FsUtil.WipeDirectory(sessionDir);
+                return 6;
+            }
+            if (proc == null)
+            {
+                MessageBox.Show("启动浏览器失败。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                lockStream.Dispose();
+                FsUtil.WipeDirectory(sessionDir);
+                return 6;
+            }
+            Log.Info("chrome started, pid=" + proc.Id);
+
+            if (testMode)
+            {
+                proc.WaitForExit();
+            }
+            else
+            {
+                using (var status = new StatusForm(proc))
+                {
+                    Application.Run(status);
+                }
+            }
+
+            WaitForProfileRelease(profileDir, 20_000);
+
+            bool saved = false;
+            try
+            {
+                rawKey = ProfileStore.TryGetOscryptKey(profileDir);
+                byte[] zip = ProfileStore.Pack(profileDir, rawKey);
+                byte[] blob = Volume.Build(password, zip);
+                Volume.SaveAtomic(volPath, blob);
+                saved = true;
+                Log.Info("saved volume bytes=" + blob.Length + " payload=" + zip.Length + " key=" + (rawKey != null));
+            }
+            catch (Exception ex)
+            {
+                Log.Error("save failed: " + ex);
+                MessageBox.Show("加密保存失败：\n" + ex.Message + "\n\n明文临时目录已保留以便恢复：\n" + sessionDir, "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            lockStream.Dispose();
+            if (saved && !keepSession)
+            {
+                FsUtil.WipeDirectory(sessionDir);
+                Log.Info("session wiped");
+            }
+            else
+            {
+                Log.Warn("session kept: " + sessionDir);
+            }
+
+            return saved ? 0 : 7;
+        }
+        finally
+        {
+            try { mutex.ReleaseMutex(); } catch { }
+        }
+    }
+
+    private static void CleanupStaleSessions(string root)
+    {
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories(root))
+            {
+                string lockFile = Path.Combine(dir, "owner.lock");
+                bool inUse = false;
+                try
+                {
+                    if (File.Exists(lockFile))
+                    {
+                        using var fs = new FileStream(lockFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    }
+                }
+                catch (IOException)
+                {
+                    inUse = true;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    inUse = true;
+                }
+
+                if (!inUse)
+                {
+                    FsUtil.WipeDirectory(dir);
+                    Log.Info("cleaned stale session: " + dir);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("stale session cleanup failed: " + ex.Message);
+        }
+    }
+
+    private static void WaitForProfileRelease(string profileDir, int timeoutMs)
+    {
+        string[] check =
+        {
+            "Local State",
+            Path.Combine("Default", "Preferences"),
+            Path.Combine("Default", "Cookies"),
+            Path.Combine("Default", "Network", "Cookies"),
+        };
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            bool ok = true;
+            foreach (string rel in check)
+            {
+                string p = Path.Combine(profileDir, rel);
+                if (!File.Exists(p))
+                    continue;
+                try
+                {
+                    using var fs = new FileStream(p, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException)
+                {
+                    ok = false;
+                    break;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+            {
+                Thread.Sleep(300);
+                return;
+            }
+            Thread.Sleep(250);
+        }
+        Log.Warn("profile files still locked after timeout; packing anyway");
+    }
+}

@@ -1,0 +1,15 @@
+# 构建产物
+src/bin/
+src/obj/
+PEB.exe
+
+# 运行时数据（勿提交：含加密卷与日志）
+data.volume
+data.volume.bak
+data.volume.tmp
+flags.txt
+peb.log
+selftest.log
+
+# 第三方浏览器（自行下载 ungoogled-chromium 放入 browser/）
+browser/

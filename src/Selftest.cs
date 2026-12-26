@@ -1,0 +1,232 @@
+using System.Security.Cryptography;
+using System.Text;
+using Peb.Crypto;
+
+namespace Peb;
+
+internal static class Selftest
+{
+    private static int _passed;
+    private static int _failed;
+    private static readonly StringBuilder Output = new();
+
+    public static int Run(string[] args)
+    {
+        try
+        {
+            string logPath = Path.Combine(AppContext.BaseDirectory, "selftest.log");
+            for (int i = 1; i < args.Length - 1; i++)
+                if (args[i] == "--log")
+                    logPath = args[i + 1];
+
+            RunTests();
+
+            string text = Output.ToString();
+            try { File.WriteAllText(logPath, text, Encoding.UTF8); } catch { }
+            return _failed == 0 ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                string logPath = Path.Combine(AppContext.BaseDirectory, "selftest.log");
+                File.WriteAllText(logPath, "SELFTEST CRASH: " + ex, Encoding.UTF8);
+            }
+            catch { }
+            return 2;
+        }
+    }
+
+    private static void Check(string name, Action body)
+    {
+        try
+        {
+            body();
+            _passed++;
+            Output.AppendLine("PASS " + name);
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Output.AppendLine("FAIL " + name + ": " + ex.Message);
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+            throw new Exception(message);
+    }
+
+    private static void RunTests()
+    {
+        Check("xts-aes-256 vector 10 encrypt", () =>
+        {
+            byte[] key = Convert.FromHexString(XtsVectors.Key1Hex + XtsVectors.Key2Hex);
+            byte[] pt = Convert.FromHexString(XtsVectors.PlaintextHex);
+            byte[] expected = Convert.FromHexString(XtsVectors.CiphertextHex);
+            using var xts = new XtsAes256(key);
+            byte[] buf = (byte[])pt.Clone();
+            xts.Crypt(buf, XtsVectors.DataUnitNo, encrypt: true);
+            Assert(buf.AsSpan().SequenceEqual(expected), "ciphertext mismatch");
+        });
+
+        Check("xts-aes-256 vector 10 decrypt", () =>
+        {
+            byte[] key = Convert.FromHexString(XtsVectors.Key1Hex + XtsVectors.Key2Hex);
+            byte[] expected = Convert.FromHexString(XtsVectors.PlaintextHex);
+            byte[] ct = Convert.FromHexString(XtsVectors.CiphertextHex);
+            using var xts = new XtsAes256(key);
+            byte[] buf = (byte[])ct.Clone();
+            xts.Crypt(buf, XtsVectors.DataUnitNo, encrypt: false);
+            Assert(buf.AsSpan().SequenceEqual(expected), "plaintext mismatch");
+        });
+
+        Check("pbkdf2-hmac-sha512 vector", () =>
+        {
+            byte[] got = Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(XtsVectors.Pbkdf2Password),
+                Convert.FromHexString(XtsVectors.Pbkdf2SaltHex),
+                XtsVectors.Pbkdf2Iterations,
+                HashAlgorithmName.SHA512,
+                64);
+            Assert(got.AsSpan().SequenceEqual(Convert.FromHexString(XtsVectors.Pbkdf2Expected64Hex)), "pbkdf2 mismatch");
+        });
+
+        Check("volume roundtrip (500k iterations)", () =>
+        {
+            byte[] plain = RandomNumberGenerator.GetBytes(100_000);
+            string pw = "correct horse battery staple";
+            byte[] blob = Volume.Build(pw, plain);
+            Assert(blob.Length == Volume.HeaderSize + ((plain.Length + 511) / 512) * 512 + Volume.MacSize, "bad blob size");
+            byte[] got = Volume.Open(blob, pw);
+            Assert(got.AsSpan().SequenceEqual(plain), "roundtrip mismatch");
+        });
+
+        Check("volume roundtrip (empty payload)", () =>
+        {
+            byte[] blob = Volume.Build("pw-empty", Array.Empty<byte>(), iterations: 10_000);
+            byte[] got = Volume.Open(blob, "pw-empty");
+            Assert(got.Length == 0, "expected empty");
+        });
+
+        Check("volume roundtrip (exact 512 bytes)", () =>
+        {
+            byte[] plain = RandomNumberGenerator.GetBytes(512);
+            byte[] blob = Volume.Build("pw-512", plain, iterations: 10_000);
+            Assert(Volume.Open(blob, "pw-512").AsSpan().SequenceEqual(plain), "roundtrip mismatch");
+        });
+
+        Check("wrong password rejected", () =>
+        {
+            byte[] blob = Volume.Build("right-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            bool threw = false;
+            try { Volume.Open(blob, "wrong-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            Assert(threw, "wrong password did not throw WrongPasswordException");
+        });
+
+        Check("tampered ciphertext rejected", () =>
+        {
+            byte[] blob = Volume.Build("tamper-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            blob[Volume.HeaderSize + 10] ^= 0x01;
+            bool threw = false;
+            try { Volume.Open(blob, "tamper-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            Assert(threw, "tampered blob did not fail");
+        });
+
+        Check("tampered header rejected", () =>
+        {
+            byte[] blob = Volume.Build("hdr-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            blob[24] ^= 0x01; // salt
+            bool threw = false;
+            try { Volume.Open(blob, "hdr-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            Assert(threw, "tampered header did not fail");
+        });
+
+        Check("truncated blob rejected", () =>
+        {
+            byte[] blob = Volume.Build("trunc-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            bool threw = false;
+            try { Volume.Open(blob[..(blob.Length - 10)], "trunc-pw"); } catch (Volume.CorruptVolumeException) { threw = true; }
+            Assert(threw, "truncated blob did not fail");
+        });
+
+        Check("save atomic keeps .bak", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "peb-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string path = Path.Combine(dir, "data.volume");
+                Volume.SaveAtomic(path, new byte[] { 1, 2, 3 });
+                Volume.SaveAtomic(path, new byte[] { 4, 5, 6 });
+                Assert(File.ReadAllBytes(path).AsSpan().SequenceEqual(new byte[] { 4, 5, 6 }), "new content");
+                Assert(File.ReadAllBytes(path + ".bak").AsSpan().SequenceEqual(new byte[] { 1, 2, 3 }), "bak content");
+                Assert(!File.Exists(path + ".tmp"), "tmp should be gone");
+            }
+            finally
+            {
+                FsUtil.WipeDirectory(dir);
+            }
+        });
+
+        Check("dpapi roundtrip", () =>
+        {
+            byte[] data = RandomNumberGenerator.GetBytes(32);
+            byte[] prot = Dpapi.Protect(data);
+            byte[] back = Dpapi.Unprotect(prot);
+            Assert(back.AsSpan().SequenceEqual(data), "dpapi roundtrip mismatch");
+        });
+
+        Check("profile pack/unpack with exclusions and oscrypt key", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "peb-selftest-" + Guid.NewGuid().ToString("N"));
+            string profile = Path.Combine(dir, "profile");
+            Directory.CreateDirectory(Path.Combine(profile, "Default", "Network"));
+            Directory.CreateDirectory(Path.Combine(profile, "Default", "Cache"));
+            Directory.CreateDirectory(Path.Combine(profile, "Crashpad"));
+            try
+            {
+                File.WriteAllText(Path.Combine(profile, "Default", "Network", "Cookies"), "cookie-data");
+                File.WriteAllText(Path.Combine(profile, "Default", "History"), "history-data");
+                File.WriteAllText(Path.Combine(profile, "Default", "Cache", "junk"), "cache-data");
+                File.WriteAllText(Path.Combine(profile, "Crashpad", "dump"), "crash-data");
+                File.WriteAllText(Path.Combine(profile, "First Run"), "x");
+
+                byte[] rawKey = RandomNumberGenerator.GetBytes(32);
+                // simulate a Local State written on another machine (just needs valid JSON here)
+                File.WriteAllText(Path.Combine(profile, "Local State"), "{\"os_crypt\":{\"encrypted_key\":\"\"}}");
+
+                byte[] zip = ProfileStore.Pack(profile, rawKey);
+                string outDir = Path.Combine(dir, "out");
+                byte[]? key2 = ProfileStore.Unpack(zip, outDir);
+                Assert(key2 != null && key2.AsSpan().SequenceEqual(rawKey), "oscrypt key mismatch");
+                Assert(File.ReadAllText(Path.Combine(outDir, "Default", "Network", "Cookies")) == "cookie-data", "cookies missing");
+                Assert(File.ReadAllText(Path.Combine(outDir, "Default", "History")) == "history-data", "history missing");
+                Assert(!File.Exists(Path.Combine(outDir, "Default", "Cache", "junk")), "cache should be excluded");
+                Assert(!File.Exists(Path.Combine(outDir, "Crashpad", "dump")), "crashpad should be excluded");
+                Assert(!File.Exists(Path.Combine(outDir, "First Run")), "First Run should be excluded");
+
+                // re-wrap for this user, then read back
+                ProfileStore.ApplyOscryptKey(outDir, rawKey);
+                byte[]? key3 = ProfileStore.TryGetOscryptKey(outDir);
+                Assert(key3 != null && key3.AsSpan().SequenceEqual(rawKey), "rewrapped key mismatch");
+            }
+            finally
+            {
+                FsUtil.WipeDirectory(dir);
+            }
+        });
+
+        Check("wipe removes directory", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "peb-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(dir, "a"));
+            File.WriteAllBytes(Path.Combine(dir, "a", "b.bin"), RandomNumberGenerator.GetBytes(200_000));
+            FsUtil.WipeDirectory(dir);
+            Assert(!Directory.Exists(dir), "dir still exists after wipe");
+        });
+
+        Output.AppendLine($"SUMMARY passed={_passed} failed={_failed}");
+    }
+}
