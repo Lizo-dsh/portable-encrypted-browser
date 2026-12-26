@@ -15,31 +15,29 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--selftest")
             return Selftest.Run(args);
 
-        // Hidden test/automation mode: PEB.exe --test-run <password> [--keep-session] <chrome args...>
+        // Hidden test/automation mode: PEB.exe --test-run <password> [--profile <name>] [--keep-session] <chrome args...>
         // Skips the password dialog and the status window. Never use it in normal operation.
         bool testMode = false;
         string? testPassword = null;
+        string? profileArg = null;
         bool keepSession = false;
         var forwardArgs = new List<string>();
+        int startIdx = 0;
         if (args.Length >= 2 && args[0] == "--test-run")
         {
             testMode = true;
             testPassword = args[1];
-            for (int i = 2; i < args.Length; i++)
-            {
-                if (args[i] == "--keep-session")
-                    keepSession = true;
-                else
-                    forwardArgs.Add(args[i]);
-            }
+            startIdx = 2;
         }
-        else
+        for (int i = startIdx; i < args.Length; i++)
         {
-            foreach (string a in args)
-            {
-                if (!a.StartsWith("--", StringComparison.Ordinal))
-                    forwardArgs.Add(a);
-            }
+            string a = args[i];
+            if (a == "--keep-session")
+                keepSession = true;
+            else if (a == "--profile" && i + 1 < args.Length)
+                profileArg = args[++i];
+            else if (testMode || !a.StartsWith("--", StringComparison.Ordinal))
+                forwardArgs.Add(a);
         }
 
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -48,9 +46,6 @@ internal static class Program
 
         string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string chromeExe = Path.Combine(baseDir, "browser", "chrome.exe");
-        string volPath = Path.Combine(baseDir, "data.volume");
-        string bakPath = volPath + ".bak";
-        string tmpPath = volPath + ".tmp";
         Log.Init(Path.Combine(baseDir, "peb.log"));
         Log.Info("PEB start, base=" + baseDir);
 
@@ -69,6 +64,51 @@ internal static class Program
                 MessageBox.Show("找不到浏览器：\n" + chromeExe + "\n\n请把 ungoogled-chromium 便携版解压到 browser 目录。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 3;
             }
+
+            string profilesDir = Path.Combine(baseDir, "profiles");
+            Directory.CreateDirectory(profilesDir);
+            MigrateLegacyVolume(baseDir, profilesDir);
+
+            string profileName;
+            string password;
+            if (testMode)
+            {
+                profileName = profileArg ?? "default";
+                password = testPassword!;
+            }
+            else if (profileArg != null)
+            {
+                profileName = profileArg;
+                if (!Profiles.IsValidName(profileName))
+                {
+                    MessageBox.Show("配置名不合法：不能为空、不能含路径符号，最长 40 字。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return 1;
+                }
+                string vp = Profiles.VolumePath(profilesDir, profileName);
+                using var dlg = new PasswordForm(!File.Exists(vp));
+                if (dlg.ShowDialog() != DialogResult.OK)
+                {
+                    Log.Info("password dialog cancelled");
+                    return 1;
+                }
+                password = dlg.Password;
+            }
+            else
+            {
+                using var chooser = new ProfileForm(profilesDir);
+                if (chooser.ShowDialog() != DialogResult.OK || chooser.SelectedProfile == null)
+                {
+                    Log.Info("profile dialog cancelled");
+                    return 1;
+                }
+                profileName = chooser.SelectedProfile;
+                password = chooser.Password;
+            }
+
+            string volPath = Profiles.VolumePath(profilesDir, profileName);
+            string bakPath = volPath + ".bak";
+            string tmpPath = volPath + ".tmp";
+            Log.Info("profile=" + profileName);
 
             // Recovery: restore from backup if the main volume is missing.
             if (!File.Exists(volPath) && File.Exists(bakPath))
@@ -89,21 +129,6 @@ internal static class Program
             }
 
             bool isNew = !File.Exists(volPath);
-            string password;
-            if (testMode)
-            {
-                password = testPassword!;
-            }
-            else
-            {
-                using var dlg = new PasswordForm(isNew);
-                if (dlg.ShowDialog() != DialogResult.OK)
-                {
-                    Log.Info("password dialog cancelled");
-                    return 1;
-                }
-                password = dlg.Password;
-            }
 
             byte[] payload;
             if (isNew)
@@ -340,5 +365,28 @@ internal static class Program
             Thread.Sleep(250);
         }
         Log.Warn("profile files still locked after timeout; packing anyway");
+    }
+
+    private static void MigrateLegacyVolume(string baseDir, string profilesDir)
+    {
+        string legacy = Path.Combine(baseDir, "data.volume");
+        string target = Path.Combine(profilesDir, "default.volume");
+        if (!File.Exists(legacy) || File.Exists(target))
+            return;
+        try
+        {
+            File.Move(legacy, target);
+            foreach (string ext in new[] { ".bak", ".tmp" })
+            {
+                string l = legacy + ext, t = target + ext;
+                if (File.Exists(l) && !File.Exists(t))
+                    File.Move(l, t);
+            }
+            Log.Info("migrated data.volume to profiles/default.volume");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("legacy volume migration failed: " + ex.Message);
+        }
     }
 }

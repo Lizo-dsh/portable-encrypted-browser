@@ -1,14 +1,14 @@
 # PEB — 便携加密浏览器（Portable Encrypted Browser）
 
-把一份 Chromium 用户配置（Cookie、登录态、书签、历史）装进**一个加密文件** `data.volume` 的 Windows 便携浏览器。
-整个目录拷到 U 盘即可带走：不安装、不写注册表、不需要管理员权限；浏览期间数据只在临时目录明文存在，退出后重新加密并擦除。
+把 Chromium 用户配置（Cookie、登录态、书签、历史）装进**加密卷文件**的 Windows 便携浏览器；支持多个 profile（每个 profile 一个加密卷）。
+整个目录拷到 U 盘即可带走：不安装、不写注册表、不需要管理员权限；浏览期间数据只在会话目录明文存在，退出后重新加密并擦除。
 
 ## 目录
 
 ```
 PEB.exe        启动器（自包含单文件，Win10 x64 可直接运行，约 45 MB）
 browser/       ungoogled-chromium 159（去谷歌化 Chromium：无 Google 服务、无遥测、无 Safe Browsing）
-data.volume    加密数据卷（首次运行后生成；内含浏览器配置 + os_crypt 密钥）
+profiles/      各 profile 的加密卷：<名字>.volume（内含浏览器配置 + os_crypt 密钥）
 flags.txt      （可选）每行一个 Chromium 启动参数
 peb.log        运行日志（不记密码）
 src/           启动器源码（C#，.NET 9）
@@ -16,15 +16,19 @@ src/           启动器源码（C#，.NET 9）
 
 ## 使用
 
-1. 双击 `PEB.exe`。
-2. **首次**：弹出「设置密码（至少 8 位）」，输两次 → 生成 `data.volume`，自动打开 Chromium。
-3. **之后**：弹出解锁框，输入密码 → 打开 Chromium，Cookie/登录态原样在。
-4. **关闭 Chromium 窗口**：PEB 自动把配置重新加密写回 `data.volume`，然后擦除临时会话目录并退出。
+1. 双击 `PEB.exe`，弹出「选择配置」窗口（首次会直接让你新建 profile，默认名 `default`）。
+2. **新建**：输入 profile 名 → 设置密码（至少 8 位，输两次）→ 生成 `profiles\<名字>.volume`，自动打开 Chromium。
+3. **打开**：选中一个 profile → 输入密码 → 打开 Chromium，Cookie/登录态原样在。
+4. **改密码**：选中 profile → 输入当前密码 → 设置新密码；会用新盐、新密钥重加密整个卷，并删除仍可用旧密码打开的 `.bak`。
+5. **删除**：选中 profile → 确认后删除 `<名字>.volume`（含 `.bak`/`.tmp`），数据不可恢复。
+6. **关闭 Chromium 窗口**：PEB 自动把配置重新加密写回对应卷，然后擦除会话目录并退出。
 
 注意：
-- 关闭浏览器窗口后要等 PEB 弹窗/日志出现保存完成（约几秒），再拔 U 盘。
+- 关闭浏览器窗口后要等 PEB 保存完成（约几秒），再拔 U 盘。
 - 密码忘记无法恢复（无后门、无恢复码）；丢密码等于丢数据。
-- `data.volume` 与 `PEB.exe` 配套使用；换机器时把整个目录一起拷走。
+- 命令行可直接打开指定 profile：`PEB.exe --profile work`（不存在则按新建流程设密码）。
+- 旧版单卷 `data.volume` 会自动迁移为 `profiles\default.volume`。
+- 整个目录（`PEB.exe`、`browser/`、`profiles/`）一起拷走。
 
 ## flags.txt（可选）
 
@@ -58,8 +62,8 @@ pwsh ./build.ps1
 
 ## 调试/自检
 
-- `PEB.exe --selftest [--log 路径]`：14 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、备份恢复、DPAPI、打包过滤、擦除）。
-- `PEB.exe --test-run <密码> [--keep-session] <chromium 参数...>`：免对话框跑一遍（用于自动化）。
+- `PEB.exe --selftest [--log 路径]`：16 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、备份恢复、DPAPI、打包过滤、擦除、改密码重加密并删旧备份、profile 名校验）。
+- `PEB.exe --test-run <密码> [--profile <名字>] [--keep-session] <chromium 参数...>`：免对话框跑一遍（用于自动化，默认 profile 为 `default`）。
 - 会话临时目录默认在安装目录下的 `session\<guid>`（如 U 盘）；安装目录不可写时退回 `%TEMP%\peb\<guid>`；环境变量 `PEB_SESSION_ROOT` 可覆盖。Chromium 子进程的 `TEMP/TMP` 也指向该会话目录，宿主机的 `%TEMP%` 不会收到明文。
 
 ## 已知限制

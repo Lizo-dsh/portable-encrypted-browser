@@ -7,6 +7,8 @@ PEB.exe
 data.volume
 data.volume.bak
 data.volume.tmp
+profiles/
+session/
 flags.txt
 peb.log
 selftest.log

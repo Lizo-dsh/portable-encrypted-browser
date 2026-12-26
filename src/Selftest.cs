@@ -227,6 +227,40 @@ internal static class Selftest
             Assert(!Directory.Exists(dir), "dir still exists after wipe");
         });
 
+        Check("profile password change re-encrypts and drops old backup", () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "peb-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string path = Path.Combine(dir, "default.volume");
+                byte[] payload = Encoding.UTF8.GetBytes("payload-" + Guid.NewGuid().ToString("N"));
+                Volume.SaveAtomic(path, Volume.Build("old-pass-123", payload));
+                Volume.SaveAtomic(path, Volume.Build("old-pass-123", payload)); // creates .bak
+                Profiles.ChangePassword(path, "old-pass-123", "new-pass-456");
+                bool oldRejected = false;
+                try { Volume.Open(File.ReadAllBytes(path), "old-pass-123"); }
+                catch (Volume.WrongPasswordException) { oldRejected = true; }
+                Assert(oldRejected, "old password still opens volume");
+                byte[] back = Volume.Open(File.ReadAllBytes(path), "new-pass-456");
+                Assert(back.AsSpan().SequenceEqual(payload), "payload mismatch after password change");
+                Assert(!File.Exists(path + ".bak"), ".bak with old password should be removed");
+            }
+            finally
+            {
+                FsUtil.WipeDirectory(dir);
+            }
+        });
+
+        Check("profile name validation", () =>
+        {
+            Assert(Profiles.IsValidName("work"), "work should be valid");
+            Assert(Profiles.IsValidName("工作"), "chinese name should be valid");
+            Assert(!Profiles.IsValidName("a/b"), "slash should be invalid");
+            Assert(!Profiles.IsValidName(".."), "dotdot should be invalid");
+            Assert(!Profiles.IsValidName(""), "empty should be invalid");
+        });
+
         Output.AppendLine($"SUMMARY passed={_passed} failed={_failed}");
     }
 }
