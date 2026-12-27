@@ -53,7 +53,7 @@ src/           启动器源码（C#，.NET 9）
 
 ## 密码与密钥的内存处理
 
-- 密码输入使用原生 Win32 EDIT 控件（`Forms/NativePasswordBox.cs`），**不经过托管 string**：从控件读到非托管缓冲区后直接转 UTF-8 字节，缓冲区与临时 char[] 随即清零。
+- 密码输入使用 `Forms/NativePasswordBox.cs`：密码框是系统掩码的 TextBox，但读取密码时用 `WM_GETTEXT` 直接读到非托管缓冲区，转 UTF-8 字节后立即清零缓冲区与临时 char[]，**不读 `.Text` 属性、不产生托管 string**。
 - 解锁后立即用 PBKDF2 派生 96 字节主密钥（64 字节 XTS + 32 字节 HMAC）保存在 `Volume.VolumeKey` 中，**密码字节当场清零**；整个会话只保留主密钥，退出保存时用同一主密钥重加密（盐不变），不再需要密码。
 - 主密钥在退出时 `Dispose()` 清零；AES 的 key schedule 由 .NET 内部持有，无法清零（托管实现的固有限制）。
 - 卷头只存盐、迭代次数、算法标识，不存密码。

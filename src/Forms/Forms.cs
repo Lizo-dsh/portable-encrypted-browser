@@ -36,17 +36,15 @@ internal sealed class PasswordForm : Form
         Controls.Add(title);
 
         _pw.Location = new Point(16, 42);
-        _pw.Size = new Size(348, 24);
+        _pw.Width = 348;
         _pw.TabIndex = 0;
-        _pw.EnterPressed += OnOk;
         Controls.Add(_pw);
 
         if (setup)
         {
             _pw2.Location = new Point(16, 78);
-            _pw2.Size = new Size(348, 24);
+            _pw2.Width = 348;
             _pw2.TabIndex = 1;
-            _pw2.EnterPressed += OnOk;
             Controls.Add(_pw2);
         }
 
