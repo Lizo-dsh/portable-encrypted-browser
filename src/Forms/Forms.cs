@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Security.Cryptography;
 using System.Windows.Forms;
 using Peb.Crypto;
 
@@ -8,10 +9,10 @@ namespace Peb.Forms;
 internal sealed class PasswordForm : Form
 {
     private readonly bool _setup;
-    private readonly TextBox _pw = new();
-    private readonly TextBox _pw2 = new();
+    private readonly NativePasswordBox _pw = new();
+    private readonly NativePasswordBox _pw2 = new();
     private readonly Label _msg = new();
-    public string Password { get; private set; } = "";
+    public byte[] PasswordBytes { get; private set; } = Array.Empty<byte>();
 
     public PasswordForm(bool setup, string? windowTitle = null, string? labelText = null)
     {
@@ -35,19 +36,17 @@ internal sealed class PasswordForm : Form
         Controls.Add(title);
 
         _pw.Location = new Point(16, 42);
-        _pw.Width = 348;
-        _pw.UseSystemPasswordChar = true;
-        _pw.PlaceholderText = "密码";
+        _pw.Size = new Size(348, 24);
         _pw.TabIndex = 0;
+        _pw.EnterPressed += OnOk;
         Controls.Add(_pw);
 
         if (setup)
         {
             _pw2.Location = new Point(16, 78);
-            _pw2.Width = 348;
-            _pw2.UseSystemPasswordChar = true;
-            _pw2.PlaceholderText = "再次输入密码";
+            _pw2.Size = new Size(348, 24);
             _pw2.TabIndex = 1;
+            _pw2.EnterPressed += OnOk;
             Controls.Add(_pw2);
         }
 
@@ -82,29 +81,51 @@ internal sealed class PasswordForm : Form
 
     private void OnOk(object? sender, EventArgs e)
     {
-        string p1 = _pw.Text;
+        int len = _pw.PasswordLengthChars;
         if (_setup)
         {
-            if (p1.Length < 8)
+            if (len < 8)
             {
                 _msg.Text = "密码至少 8 位";
                 return;
             }
-            if (p1 != _pw2.Text)
+            byte[] p1 = _pw.ReadPasswordBytes();
+            byte[] p2 = _pw2.ReadPasswordBytes();
+            bool same = CryptographicOperations.FixedTimeEquals(p1, p2);
+            CryptographicOperations.ZeroMemory(p2);
+            if (!same)
             {
+                CryptographicOperations.ZeroMemory(p1);
                 _msg.Text = "两次输入不一致";
                 return;
             }
+            PasswordBytes = p1;
         }
-        else if (p1.Length == 0)
+        else if (len == 0)
         {
             _msg.Text = "请输入密码";
             return;
         }
-
-        Password = p1;
+        else
+        {
+            PasswordBytes = _pw.ReadPasswordBytes();
+        }
+        _pw.Clear();
+        _pw2.Clear();
         DialogResult = DialogResult.OK;
         Close();
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _pw.Clear();
+        _pw2.Clear();
+        if (DialogResult != DialogResult.OK && PasswordBytes.Length > 0)
+        {
+            CryptographicOperations.ZeroMemory(PasswordBytes);
+            PasswordBytes = Array.Empty<byte>();
+        }
+        base.OnFormClosed(e);
     }
 }
 
@@ -227,7 +248,7 @@ internal sealed class ProfileForm : Form
     private readonly Button _quit = new();
 
     public string? SelectedProfile { get; private set; }
-    public string Password { get; private set; } = "";
+    public byte[] PasswordBytes { get; private set; } = Array.Empty<byte>();
 
     public ProfileForm(string profilesDir)
     {
@@ -312,7 +333,7 @@ internal sealed class ProfileForm : Form
         if (dlg.ShowDialog() != DialogResult.OK)
             return;
         SelectedProfile = name;
-        Password = dlg.Password;
+        PasswordBytes = dlg.PasswordBytes;
         DialogResult = DialogResult.OK;
         Close();
     }
@@ -332,7 +353,7 @@ internal sealed class ProfileForm : Form
         if (dlg.ShowDialog() != DialogResult.OK)
             return;
         SelectedProfile = name;
-        Password = dlg.Password;
+        PasswordBytes = dlg.PasswordBytes;
         DialogResult = DialogResult.OK;
         Close();
     }
@@ -351,7 +372,7 @@ internal sealed class ProfileForm : Form
             return;
         try
         {
-            Profiles.ChangePassword(path, oldDlg.Password, newDlg.Password);
+            Profiles.ChangePassword(path, oldDlg.PasswordBytes, newDlg.PasswordBytes);
             Log.Info("password changed for profile " + name);
             MessageBox.Show("密码已修改。", "PEB", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -366,6 +387,11 @@ internal sealed class ProfileForm : Form
         catch (Exception ex)
         {
             MessageBox.Show("修改密码失败：" + ex.Message, "PEB", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(oldDlg.PasswordBytes);
+            CryptographicOperations.ZeroMemory(newDlg.PasswordBytes);
         }
     }
 

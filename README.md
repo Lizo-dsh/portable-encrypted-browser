@@ -51,6 +51,13 @@ src/           启动器源码（C#，.NET 9）
 - Chromium 的 `os_crypt` 密钥随卷保存；解包时用当前 Windows 用户的 DPAPI 重新封装写入 `Local State`，换机器/换用户后仍可解出 Cookie（DPAPI 只保护本机临时副本）。
 - 卷内只打包必要配置：`profile/`（排除缓存、GPU 缓存、Crashpad 等）与 `keys/oscrypt.key`。
 
+## 密码与密钥的内存处理
+
+- 密码输入使用原生 Win32 EDIT 控件（`Forms/NativePasswordBox.cs`），**不经过托管 string**：从控件读到非托管缓冲区后直接转 UTF-8 字节，缓冲区与临时 char[] 随即清零。
+- 解锁后立即用 PBKDF2 派生 96 字节主密钥（64 字节 XTS + 32 字节 HMAC）保存在 `Volume.VolumeKey` 中，**密码字节当场清零**；整个会话只保留主密钥，退出保存时用同一主密钥重加密（盐不变），不再需要密码。
+- 主密钥在退出时 `Dispose()` 清零；AES 的 key schedule 由 .NET 内部持有，无法清零（托管实现的固有限制）。
+- 卷头只存盐、迭代次数、算法标识，不存密码。
+
 ## 浏览器完整性校验（SHA3-256）
 
 启动时（解锁 profile 之前）用 SHA3-256（FIPS 202）逐个校验 `browser/` 下的所有文件，对照同目录的 `browser.manifest`：
@@ -74,7 +81,7 @@ pwsh ./build.ps1
 
 ## 调试/自检
 
-- `PEB.exe --selftest [--log 路径]`：18 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、备份恢复、DPAPI、打包过滤、擦除、改密码重加密并删旧备份、profile 名校验、SHA3-256 官方向量、浏览器清单校验与篡改检测）。
+- `PEB.exe --selftest [--log 路径]`：19 项算法与流程自检（XTS/PBKDF2 官方向量、卷往返、错密码、篡改、截断、会话主密钥重存、备份恢复、DPAPI、打包过滤、擦除、改密码重加密并删旧备份、profile 名校验、SHA3-256 官方向量、浏览器清单校验与篡改检测）。
 - `PEB.exe --verify-browser [--base 目录]` / `PEB.exe --gen-manifest [--base 目录]`：校验/生成 `browser.manifest`。
 - `PEB.exe --test-run <密码> [--profile <名字>] [--keep-session] <chromium 参数...>`：免对话框跑一遍（用于自动化，默认 profile 为 `default`）。
 - 会话临时目录默认在安装目录下的 `session\<guid>`（如 U 盘）；安装目录不可写时退回 `%TEMP%\peb\<guid>`；环境变量 `PEB_SESSION_ROOT` 可覆盖。Chromium 子进程的 `TEMP/TMP` 也指向该会话目录，宿主机的 `%TEMP%` 不会收到明文。

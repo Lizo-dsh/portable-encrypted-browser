@@ -58,6 +58,8 @@ internal static class Selftest
             throw new Exception(message);
     }
 
+    private static byte[] Pw(string s) => Encoding.UTF8.GetBytes(s);
+
     private static void RunTests()
     {
         Check("xts-aes-256 vector 10 encrypt", () =>
@@ -96,59 +98,76 @@ internal static class Selftest
         Check("volume roundtrip (500k iterations)", () =>
         {
             byte[] plain = RandomNumberGenerator.GetBytes(100_000);
-            string pw = "correct horse battery staple";
+            byte[] pw = Pw("correct horse battery staple");
             byte[] blob = Volume.Build(pw, plain);
             Assert(blob.Length == Volume.HeaderSize + ((plain.Length + 511) / 512) * 512 + Volume.MacSize, "bad blob size");
             byte[] got = Volume.Open(blob, pw);
             Assert(got.AsSpan().SequenceEqual(plain), "roundtrip mismatch");
+            CryptographicOperations.ZeroMemory(pw);
         });
 
         Check("volume roundtrip (empty payload)", () =>
         {
-            byte[] blob = Volume.Build("pw-empty", Array.Empty<byte>(), iterations: 10_000);
-            byte[] got = Volume.Open(blob, "pw-empty");
+            byte[] blob = Volume.Build(Pw("pw-empty"), Array.Empty<byte>(), iterations: 10_000);
+            byte[] got = Volume.Open(blob, Pw("pw-empty"));
             Assert(got.Length == 0, "expected empty");
         });
 
         Check("volume roundtrip (exact 512 bytes)", () =>
         {
             byte[] plain = RandomNumberGenerator.GetBytes(512);
-            byte[] blob = Volume.Build("pw-512", plain, iterations: 10_000);
-            Assert(Volume.Open(blob, "pw-512").AsSpan().SequenceEqual(plain), "roundtrip mismatch");
+            byte[] blob = Volume.Build(Pw("pw-512"), plain, iterations: 10_000);
+            Assert(Volume.Open(blob, Pw("pw-512")).AsSpan().SequenceEqual(plain), "roundtrip mismatch");
         });
 
         Check("wrong password rejected", () =>
         {
-            byte[] blob = Volume.Build("right-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            byte[] blob = Volume.Build(Pw("right-pw"), RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
             bool threw = false;
-            try { Volume.Open(blob, "wrong-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            try { Volume.Open(blob, Pw("wrong-pw")); } catch (Volume.WrongPasswordException) { threw = true; }
             Assert(threw, "wrong password did not throw WrongPasswordException");
         });
 
         Check("tampered ciphertext rejected", () =>
         {
-            byte[] blob = Volume.Build("tamper-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            byte[] blob = Volume.Build(Pw("tamper-pw"), RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
             blob[Volume.HeaderSize + 10] ^= 0x01;
             bool threw = false;
-            try { Volume.Open(blob, "tamper-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            try { Volume.Open(blob, Pw("tamper-pw")); } catch (Volume.WrongPasswordException) { threw = true; }
             Assert(threw, "tampered blob did not fail");
         });
 
         Check("tampered header rejected", () =>
         {
-            byte[] blob = Volume.Build("hdr-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            byte[] blob = Volume.Build(Pw("hdr-pw"), RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
             blob[24] ^= 0x01; // salt
             bool threw = false;
-            try { Volume.Open(blob, "hdr-pw"); } catch (Volume.WrongPasswordException) { threw = true; }
+            try { Volume.Open(blob, Pw("hdr-pw")); } catch (Volume.WrongPasswordException) { threw = true; }
             Assert(threw, "tampered header did not fail");
         });
 
         Check("truncated blob rejected", () =>
         {
-            byte[] blob = Volume.Build("trunc-pw", RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
+            byte[] blob = Volume.Build(Pw("trunc-pw"), RandomNumberGenerator.GetBytes(4096), iterations: 10_000);
             bool threw = false;
-            try { Volume.Open(blob[..(blob.Length - 10)], "trunc-pw"); } catch (Volume.CorruptVolumeException) { threw = true; }
+            try { Volume.Open(blob[..(blob.Length - 10)], Pw("trunc-pw")); } catch (Volume.CorruptVolumeException) { threw = true; }
             Assert(threw, "truncated blob did not fail");
+        });
+
+        Check("session key re-saves without the password", () =>
+        {
+            byte[] plain = RandomNumberGenerator.GetBytes(2048);
+            byte[] pw = Pw("session-key-pw");
+            byte[] blob1 = Volume.Build(pw, plain, iterations: 10_000);
+            byte[] got1 = Volume.Open(blob1, pw, out Volume.VolumeKey? key);
+            Assert(key != null, "no session key returned");
+            Assert(got1.AsSpan().SequenceEqual(plain), "first open mismatch");
+            byte[] blob2 = Volume.Build(key!, plain);
+            Assert(blob2.AsSpan().SequenceEqual(blob1), "same key should produce identical blob");
+            key!.Dispose();
+            Assert(key.Key.All(b => b == 0), "key not zeroed on Dispose");
+            Assert(Volume.Open(blob2, pw).AsSpan().SequenceEqual(plain), "re-open mismatch");
+            CryptographicOperations.ZeroMemory(pw);
         });
 
         Check("save atomic keeps .bak", () =>
@@ -235,16 +254,20 @@ internal static class Selftest
             {
                 string path = Path.Combine(dir, "default.volume");
                 byte[] payload = Encoding.UTF8.GetBytes("payload-" + Guid.NewGuid().ToString("N"));
-                Volume.SaveAtomic(path, Volume.Build("old-pass-123", payload));
-                Volume.SaveAtomic(path, Volume.Build("old-pass-123", payload)); // creates .bak
-                Profiles.ChangePassword(path, "old-pass-123", "new-pass-456");
+                byte[] oldPw = Pw("old-pass-123");
+                byte[] newPw = Pw("new-pass-456");
+                Volume.SaveAtomic(path, Volume.Build(oldPw, payload));
+                Volume.SaveAtomic(path, Volume.Build(oldPw, payload)); // creates .bak
+                Profiles.ChangePassword(path, oldPw, newPw);
                 bool oldRejected = false;
-                try { Volume.Open(File.ReadAllBytes(path), "old-pass-123"); }
+                try { Volume.Open(File.ReadAllBytes(path), oldPw); }
                 catch (Volume.WrongPasswordException) { oldRejected = true; }
                 Assert(oldRejected, "old password still opens volume");
-                byte[] back = Volume.Open(File.ReadAllBytes(path), "new-pass-456");
+                byte[] back = Volume.Open(File.ReadAllBytes(path), newPw);
                 Assert(back.AsSpan().SequenceEqual(payload), "payload mismatch after password change");
                 Assert(!File.Exists(path + ".bak"), ".bak with old password should be removed");
+                CryptographicOperations.ZeroMemory(oldPw);
+                CryptographicOperations.ZeroMemory(newPw);
             }
             finally
             {

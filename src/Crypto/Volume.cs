@@ -11,6 +11,11 @@ namespace Peb.Crypto;
 /// 64-byte salt). The container header is this app's own format, so VeraCrypt
 /// itself cannot open the file (it is not a filesystem volume).
 ///
+/// Memory hygiene: passwords are passed as UTF-8 byte arrays only (never as
+/// managed strings); the derived 96-byte key lives in a <see cref="VolumeKey"/>
+/// that the caller must Dispose, which zeroes it. The password bytes are zeroed
+/// by the caller right after unlock/derive.
+///
 /// Layout (little-endian):
 ///   0   magic "PEBVOL01" (8)
 ///   8   version u32 (1)
@@ -48,83 +53,118 @@ public static class Volume
         public CorruptVolumeException(string message) : base(message) { }
     }
 
-    /// <summary>PBKDF2-HMAC-SHA512 -> 96 bytes: 64-byte XTS key + 32-byte MAC key.</summary>
-    public static byte[] DeriveKey(string password, ReadOnlySpan<byte> salt, int iterations)
+    /// <summary>
+    /// The derived 96-byte master key (64-byte XTS key + 32-byte HMAC key) plus the
+    /// salt/iteration parameters it was derived with. Kept in memory for the whole
+    /// browser session so the password itself does not have to be retained.
+    /// Dispose zeroes the key material.
+    /// </summary>
+    public sealed class VolumeKey : IDisposable
     {
-        byte[] pw = Encoding.UTF8.GetBytes(password);
-        try
+        public byte[] Key { get; }
+        public byte[] Salt { get; }
+        public int Iterations { get; }
+
+        internal VolumeKey(byte[] key, byte[] salt, int iterations)
         {
-            return Rfc2898DeriveBytes.Pbkdf2(pw, salt, iterations, HashAlgorithmName.SHA512, 96);
+            Key = key;
+            Salt = salt;
+            Iterations = iterations;
         }
-        finally
+
+        public void Dispose()
         {
-            CryptographicOperations.ZeroMemory(pw);
+            CryptographicOperations.ZeroMemory(Key);
         }
     }
 
-    public static byte[] Build(string password, byte[] plaintext, int iterations = DefaultIterations)
+    /// <summary>PBKDF2-HMAC-SHA512 -> 96 bytes: 64-byte XTS key + 32-byte MAC key.</summary>
+    public static byte[] DeriveKey(ReadOnlySpan<byte> password, ReadOnlySpan<byte> salt, int iterations)
     {
-        ArgumentNullException.ThrowIfNull(plaintext);
+        return Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA512, 96);
+    }
+
+    /// <summary>Derives a fresh master key with a new random salt.</summary>
+    public static VolumeKey Derive(ReadOnlySpan<byte> password, int iterations = DefaultIterations)
+    {
         if (iterations < MinIterations || iterations > MaxIterations)
             throw new ArgumentOutOfRangeException(nameof(iterations));
-
         byte[] salt = RandomNumberGenerator.GetBytes(SaltSize);
         byte[] key = DeriveKey(password, salt, iterations);
+        return new VolumeKey(key, salt, iterations);
+    }
+
+    public static byte[] Build(VolumeKey key, byte[] plaintext)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(plaintext);
+        int iterations = key.Iterations;
+        if (iterations < MinIterations || iterations > MaxIterations)
+            throw new ArgumentOutOfRangeException(nameof(key));
+        if (key.Key.Length != 96 || key.Salt.Length != SaltSize)
+            throw new ArgumentException("invalid key material", nameof(key));
+
+        byte[] xtsKey = key.Key.AsSpan(0, 64).ToArray();
+        byte[] macKey = key.Key.AsSpan(64, 32).ToArray();
         try
         {
-            byte[] xtsKey = key.AsSpan(0, 64).ToArray();
-            byte[] macKey = key.AsSpan(64, 32).ToArray();
-            try
+            int ctLen = checked(((plaintext.Length + XtsAes256.DataUnitSize - 1) / XtsAes256.DataUnitSize) * XtsAes256.DataUnitSize);
+            byte[] ciphertext = new byte[ctLen];
+            Buffer.BlockCopy(plaintext, 0, ciphertext, 0, plaintext.Length);
+            using (var xts = new XtsAes256(xtsKey))
             {
-                int ctLen = checked(((plaintext.Length + XtsAes256.DataUnitSize - 1) / XtsAes256.DataUnitSize) * XtsAes256.DataUnitSize);
-                byte[] ciphertext = new byte[ctLen];
-                Buffer.BlockCopy(plaintext, 0, ciphertext, 0, plaintext.Length);
-                using (var xts = new XtsAes256(xtsKey))
-                {
-                    xts.Crypt(ciphertext, 0, encrypt: true);
-                }
-
-                byte[] header = new byte[HeaderSize];
-                Magic.CopyTo(header, 0);
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), Version);
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12), KdfPbkdf2Sha512);
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(16), (uint)iterations);
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(20), CipherXtsAes256);
-                salt.CopyTo(header, 24);
-                BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(88), (ulong)plaintext.Length);
-                BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(96), (ulong)ctLen);
-
-                byte[] mac;
-                using (var hmac = new HMACSHA512(macKey))
-                {
-                    hmac.TransformBlock(header, 0, header.Length, null, 0);
-                    hmac.TransformBlock(ciphertext, 0, ciphertext.Length, null, 0);
-                    hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-                    mac = hmac.Hash!;
-                }
-
-                byte[] result = new byte[HeaderSize + ctLen + MacSize];
-                Buffer.BlockCopy(header, 0, result, 0, HeaderSize);
-                Buffer.BlockCopy(ciphertext, 0, result, HeaderSize, ctLen);
-                Buffer.BlockCopy(mac, 0, result, HeaderSize + ctLen, MacSize);
-                CryptographicOperations.ZeroMemory(ciphertext);
-                return result;
+                xts.Crypt(ciphertext, 0, encrypt: true);
             }
-            finally
+
+            byte[] header = new byte[HeaderSize];
+            Magic.CopyTo(header, 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), Version);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12), KdfPbkdf2Sha512);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(16), (uint)iterations);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(20), CipherXtsAes256);
+            key.Salt.CopyTo(header, 24);
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(88), (ulong)plaintext.Length);
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(96), (ulong)ctLen);
+
+            byte[] mac;
+            using (var hmac = new HMACSHA512(macKey))
             {
-                CryptographicOperations.ZeroMemory(xtsKey);
-                CryptographicOperations.ZeroMemory(macKey);
+                hmac.TransformBlock(header, 0, header.Length, null, 0);
+                hmac.TransformBlock(ciphertext, 0, ciphertext.Length, null, 0);
+                hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                mac = hmac.Hash!;
             }
+
+            byte[] result = new byte[HeaderSize + ctLen + MacSize];
+            Buffer.BlockCopy(header, 0, result, 0, HeaderSize);
+            Buffer.BlockCopy(ciphertext, 0, result, HeaderSize, ctLen);
+            Buffer.BlockCopy(mac, 0, result, HeaderSize + ctLen, MacSize);
+            CryptographicOperations.ZeroMemory(ciphertext);
+            return result;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(xtsKey);
+            CryptographicOperations.ZeroMemory(macKey);
         }
     }
 
-    public static byte[] Open(byte[] blob, string password)
+    /// <summary>Builds a volume from a password (bytes), deriving a fresh salt/key.</summary>
+    public static byte[] Build(ReadOnlySpan<byte> password, byte[] plaintext, int iterations = DefaultIterations)
+    {
+        using var key = Derive(password, iterations);
+        return Build(key, plaintext);
+    }
+
+    /// <summary>
+    /// Opens a volume with a password (bytes). On success <paramref name="key"/> receives
+    /// the derived master key (caller must Dispose it), so the session can re-save
+    /// without keeping the password.
+    /// </summary>
+    public static byte[] Open(byte[] blob, ReadOnlySpan<byte> password, out VolumeKey? key)
     {
         ArgumentNullException.ThrowIfNull(blob);
+        key = null;
         if (blob.Length < HeaderSize + MacSize)
             throw new CorruptVolumeException("文件过短");
         if (!blob.AsSpan(0, 8).SequenceEqual(Magic))
@@ -147,46 +187,57 @@ public static class Volume
         if ((ulong)blob.Length != (ulong)HeaderSize + ctLen + MacSize)
             throw new CorruptVolumeException("文件长度不一致");
 
-        ReadOnlySpan<byte> salt = blob.AsSpan(24, SaltSize);
-        byte[] key = DeriveKey(password, salt, (int)iterations);
+        byte[] salt = blob.AsSpan(24, SaltSize).ToArray();
+        byte[] keyBytes = DeriveKey(password, salt, (int)iterations);
+        byte[]? xtsKey = null;
+        byte[]? macKey = null;
         try
         {
-            byte[] xtsKey = key.AsSpan(0, 64).ToArray();
-            byte[] macKey = key.AsSpan(64, 32).ToArray();
-            try
+            xtsKey = keyBytes.AsSpan(0, 64).ToArray();
+            macKey = keyBytes.AsSpan(64, 32).ToArray();
+
+            int ctLenInt = (int)ctLen;
+            byte[] expectedMac;
+            using (var hmac = new HMACSHA512(macKey))
             {
-                int ctLenInt = (int)ctLen;
-                byte[] expectedMac;
-                using (var hmac = new HMACSHA512(macKey))
-                {
-                    expectedMac = hmac.ComputeHash(blob, 0, HeaderSize + ctLenInt);
-                }
-
-                if (!CryptographicOperations.FixedTimeEquals(expectedMac, blob.AsSpan(HeaderSize + ctLenInt, MacSize)))
-                    throw new WrongPasswordException();
-
-                byte[] ciphertext = new byte[ctLenInt];
-                Buffer.BlockCopy(blob, HeaderSize, ciphertext, 0, ctLenInt);
-                using (var xts = new XtsAes256(xtsKey))
-                {
-                    xts.Crypt(ciphertext, 0, encrypt: false);
-                }
-
-                byte[] plaintext = new byte[checked((int)plainLen)];
-                Buffer.BlockCopy(ciphertext, 0, plaintext, 0, plaintext.Length);
-                CryptographicOperations.ZeroMemory(ciphertext);
-                return plaintext;
+                expectedMac = hmac.ComputeHash(blob, 0, HeaderSize + ctLenInt);
             }
-            finally
+
+            if (!CryptographicOperations.FixedTimeEquals(expectedMac, blob.AsSpan(HeaderSize + ctLenInt, MacSize)))
+                throw new WrongPasswordException();
+
+            byte[] ciphertext = new byte[ctLenInt];
+            Buffer.BlockCopy(blob, HeaderSize, ciphertext, 0, ctLenInt);
+            using (var xts = new XtsAes256(xtsKey))
             {
-                CryptographicOperations.ZeroMemory(xtsKey);
-                CryptographicOperations.ZeroMemory(macKey);
+                xts.Crypt(ciphertext, 0, encrypt: false);
             }
+
+            byte[] plaintext = new byte[checked((int)plainLen)];
+            Buffer.BlockCopy(ciphertext, 0, plaintext, 0, plaintext.Length);
+            CryptographicOperations.ZeroMemory(ciphertext);
+
+            key = new VolumeKey(keyBytes, salt, (int)iterations);
+            keyBytes = null!; // ownership transferred to VolumeKey
+            return plaintext;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(key);
+            if (keyBytes != null)
+                CryptographicOperations.ZeroMemory(keyBytes);
+            if (xtsKey != null)
+                CryptographicOperations.ZeroMemory(xtsKey);
+            if (macKey != null)
+                CryptographicOperations.ZeroMemory(macKey);
         }
+    }
+
+    /// <summary>Convenience overload: open and discard the derived key.</summary>
+    public static byte[] Open(byte[] blob, ReadOnlySpan<byte> password)
+    {
+        byte[] plaintext = Open(blob, password, out VolumeKey? key);
+        key?.Dispose();
+        return plaintext;
     }
 
     /// <summary>

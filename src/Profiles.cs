@@ -64,12 +64,14 @@ internal static class Profiles
     /// Re-encrypts the volume with a new password (new random salt and key) and removes the
     /// previous .bak, because that backup still opens with the old password.
     /// </summary>
-    public static void ChangePassword(string volumePath, string oldPassword, string newPassword)
+    public static void ChangePassword(string volumePath, byte[] oldPassword, byte[] newPassword)
     {
-        byte[] payload = Volume.Open(File.ReadAllBytes(volumePath), oldPassword);
+        byte[] payload = Volume.Open(File.ReadAllBytes(volumePath), oldPassword, out Volume.VolumeKey? oldKey);
+        oldKey?.Dispose();
         try
         {
-            byte[] blob = Volume.Build(newPassword, payload);
+            using var newKey = Volume.Derive(newPassword);
+            byte[] blob = Volume.Build(newKey, payload);
             Volume.SaveAtomic(volumePath, blob);
         }
         finally

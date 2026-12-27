@@ -60,6 +60,8 @@ internal static class Program
             return 2;
         }
 
+        byte[] passwordBytes = Array.Empty<byte>();
+        Volume.VolumeKey? vkey = null;
         try
         {
             if (!File.Exists(chromeExe))
@@ -104,11 +106,10 @@ internal static class Program
             MigrateLegacyVolume(baseDir, profilesDir);
 
             string profileName;
-            string password;
             if (testMode)
             {
                 profileName = profileArg ?? "default";
-                password = testPassword!;
+                passwordBytes = Encoding.UTF8.GetBytes(testPassword!);
             }
             else if (profileArg != null)
             {
@@ -125,7 +126,7 @@ internal static class Program
                     Log.Info("password dialog cancelled");
                     return 1;
                 }
-                password = dlg.Password;
+                passwordBytes = dlg.PasswordBytes;
             }
             else
             {
@@ -136,7 +137,7 @@ internal static class Program
                     return 1;
                 }
                 profileName = chooser.SelectedProfile;
-                password = chooser.Password;
+                passwordBytes = chooser.PasswordBytes;
             }
 
             string volPath = Profiles.VolumePath(profilesDir, profileName);
@@ -168,12 +169,13 @@ internal static class Program
             if (isNew)
             {
                 payload = ProfileStore.Pack(Path.Combine(Path.GetTempPath(), "peb-empty-does-not-exist"), null);
+                vkey = Volume.Derive(passwordBytes);
             }
             else
             {
                 try
                 {
-                    payload = Volume.Open(File.ReadAllBytes(volPath), password);
+                    payload = Volume.Open(File.ReadAllBytes(volPath), passwordBytes, out vkey);
                 }
                 catch (Volume.WrongPasswordException)
                 {
@@ -186,6 +188,9 @@ internal static class Program
                     return 5;
                 }
             }
+            // The password is no longer needed: the derived master key stays in memory
+            // (and is zeroed on Dispose at exit), the password bytes are wiped now.
+            CryptographicOperations.ZeroMemory(passwordBytes);
             Log.Info(isNew ? "new volume" : "volume unlocked");
 
             string sessionRoot = Environment.GetEnvironmentVariable("PEB_SESSION_ROOT") ?? "";
@@ -291,7 +296,7 @@ internal static class Program
             {
                 rawKey = ProfileStore.TryGetOscryptKey(profileDir);
                 byte[] zip = ProfileStore.Pack(profileDir, rawKey);
-                byte[] blob = Volume.Build(password, zip);
+                byte[] blob = Volume.Build(vkey!, zip);
                 Volume.SaveAtomic(volPath, blob);
                 saved = true;
                 Log.Info("saved volume bytes=" + blob.Length + " payload=" + zip.Length + " key=" + (rawKey != null));
@@ -317,6 +322,8 @@ internal static class Program
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(passwordBytes);
+            vkey?.Dispose();
             try { mutex.ReleaseMutex(); } catch { }
         }
     }
