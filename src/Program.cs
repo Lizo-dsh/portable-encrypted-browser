@@ -12,6 +12,12 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--version")
+        {
+            Console.WriteLine("PEB " + AppInfo.Version);
+            return 0;
+        }
+
         if (args.Length > 0 && args[0] == "--selftest")
             return Selftest.Run(args);
 
@@ -50,7 +56,7 @@ internal static class Program
         string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string chromeExe = Path.Combine(baseDir, "browser", "chrome.exe");
         Log.Init(Path.Combine(baseDir, "peb.log"));
-        Log.Info("PEB start, base=" + baseDir);
+        Log.Info("PEB " + AppInfo.Version + " start, base=" + baseDir);
 
         string mutexName = "Local\\PEB_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(baseDir.ToLowerInvariant())))[..16];
         using var mutex = new Mutex(initiallyOwned: true, mutexName, out bool createdNew);

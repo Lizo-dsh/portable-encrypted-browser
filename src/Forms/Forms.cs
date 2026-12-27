@@ -17,7 +17,7 @@ internal sealed class PasswordForm : Form
     public PasswordForm(bool setup, string? windowTitle = null, string? labelText = null)
     {
         _setup = setup;
-        Text = windowTitle ?? (setup ? "PEB — 设置密码" : "PEB — 解锁");
+        Text = windowTitle ?? (setup ? AppInfo.TitlePrefix + "设置密码" : AppInfo.TitlePrefix + "解锁");
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -184,7 +184,7 @@ internal sealed class NameForm : Form
 
     public NameForm(string initial = "default")
     {
-        Text = "PEB — 新建配置";
+        Text = AppInfo.TitlePrefix + "新建配置";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -251,7 +251,7 @@ internal sealed class ProfileForm : Form
     public ProfileForm(string profilesDir)
     {
         _profilesDir = profilesDir;
-        Text = "PEB — 选择配置";
+        Text = AppInfo.TitlePrefix + "选择配置";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -362,10 +362,10 @@ internal sealed class ProfileForm : Form
         if (name == null)
             return;
         string path = Profiles.VolumePath(_profilesDir, name);
-        using var oldDlg = new PasswordForm(false, "PEB — 修改密码", "输入当前密码");
+        using var oldDlg = new PasswordForm(false, AppInfo.TitlePrefix + "修改密码", "输入当前密码");
         if (oldDlg.ShowDialog() != DialogResult.OK)
             return;
-        using var newDlg = new PasswordForm(true, "PEB — 修改密码", "设置新密码（至少 8 位）");
+        using var newDlg = new PasswordForm(true, AppInfo.TitlePrefix + "修改密码", "设置新密码（至少 8 位）");
         if (newDlg.ShowDialog() != DialogResult.OK)
             return;
         try

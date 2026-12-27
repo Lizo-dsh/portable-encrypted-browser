@@ -15,3 +15,6 @@ selftest.log
 
 # 第三方浏览器（自行下载 ungoogled-chromium 放入 browser/）
 browser/
+
+# 本地打包产物（上传 GitHub Release，不入仓库）
+release/

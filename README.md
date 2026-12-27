@@ -3,17 +3,30 @@
 把 Chromium 用户配置（Cookie、登录态、书签、历史）装进**加密卷文件**的 Windows 便携浏览器；支持多个 profile（每个 profile 一个加密卷）。
 整个目录拷到 U 盘即可带走：不安装、不写注册表、不需要管理员权限；浏览期间数据只在会话目录明文存在，退出后重新加密并擦除。
 
+当前版本：**PEB 1.1.0**（启动器）+ **Chromium 159.0.8154.112-1.1**（ungoogled-chromium）。窗口标题会显示 PEB 版本号，`PEB.exe --version` 输出 `PEB 1.1.0`。
+
 ## 目录
 
 ```
 PEB.exe        启动器（自包含单文件，Win10 x64 可直接运行，约 45 MB）
 browser/       ungoogled-chromium 159（去谷歌化 Chromium：无 Google 服务、无遥测、无 Safe Browsing）
-browser.manifest  browser/ 的完整性清单（SHA3-256，每个文件一行）
+browser.manifest  browser/ 的完整性清单（SHA3-256，每个文件一行；随 Chromium 包发布）
 profiles/      各 profile 的加密卷：<名字>.volume（内含浏览器配置 + os_crypt 密钥）
 flags.txt      （可选）每行一个 Chromium 启动参数
 peb.log        运行日志（不记密码）
 src/           启动器源码（C#，.NET 9）
 ```
+
+## 下载与安装（两个压缩包）
+
+发布包拆成两个，更新 PEB 程序时不用重新下载 Chromium：
+
+| 压缩包 | 内容 |
+|---|---|
+| `PEB-v1.1-win-x64.zip` | `PEB.exe`、`src/`、`README.md`、`build.ps1`、`.gitignore` |
+| `ungoogled-chromium-159.0.8154.112-1.1-win-x64.zip` | `browser/`、`browser.manifest` |
+
+把两个压缩包都解压到**同一个目录**（如 U 盘根目录），得到 `PEB.exe`、`browser/`、`browser.manifest` 即可运行。以后只更新 PEB 程序时，只需替换 `PEB.exe`（或重新解压 PEB 包覆盖）——不要动 `browser/` 和 `browser.manifest`。
 
 ## 使用
 
